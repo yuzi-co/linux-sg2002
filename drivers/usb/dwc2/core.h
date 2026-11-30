@@ -106,9 +106,9 @@ struct dwc2_hsotg_req;
  * @last_load: The offset of data for the last start of request.
  * @size_loaded: The last loaded size for DxEPTSIZE for periodic IN
  * @target_frame: Targeted frame num to setup next ISOC transfer
- * @isoc_out_stopped: Descriptor DMA isochronous OUT endpoint stopped on BNA
- *                    with no request queued; the next request queued
- *                    restarts it.
+ * @isoc_out_stopped: Descriptor DMA isochronous OUT endpoint stopped after a
+ *                    BNA with no request left to restart it with; the
+ *                    next request queued restarts it.
  * @frame_overrun: Indicates SOF number overrun in DSTS
  *
  * This is the driver's state for each registered endpoint, allowing it
