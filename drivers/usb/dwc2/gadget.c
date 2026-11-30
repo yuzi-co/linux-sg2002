@@ -1079,6 +1079,13 @@ static void dwc2_gadget_start_isoc_ddma(struct dwc2_hsotg_ep *hs_ep)
 restart:
 	if (list_empty(&hs_ep->queue)) {
 		hs_ep->target_frame = TARGET_FRAME_INITIAL;
+		/*
+		 * The held packet took the last queued request. The endpoint
+		 * is stopped with nothing to restart it, as after a BNA with
+		 * an empty queue: let the next request queued restart it.
+		 */
+		if (again)
+			hs_ep->isoc_out_stopped = 1;
 		dev_dbg(hsotg->dev, "%s: No requests in queue\n", __func__);
 		return;
 	}
@@ -1145,6 +1152,7 @@ restart:
 		goto restart;
 	}
 
+	hs_ep->isoc_out_stopped = 0;
 	ctrl = dwc2_readl(hsotg, depctl);
 	ctrl |= DXEPCTL_EPENA | DXEPCTL_CNAK;
 	dwc2_writel(hsotg, ctrl, depctl);
@@ -2418,7 +2426,6 @@ static void dwc2_gadget_restart_isoc_out_ddma(struct dwc2_hsotg_ep *hs_ep)
 	    dwc2_readl(hsotg, DOEPCTL(hs_ep->index)) & DXEPCTL_EPENA)
 		return;
 
-	hs_ep->isoc_out_stopped = 0;
 	hs_ep->target_frame = dwc2_hsotg_read_frameno(hsotg);
 	dwc2_gadget_start_isoc_ddma(hs_ep);
 }
