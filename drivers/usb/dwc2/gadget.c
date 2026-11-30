@@ -218,6 +218,31 @@ static void dwc2_hsotg_ctrl_epint(struct dwc2_hsotg *hsotg,
 	local_irq_restore(flags);
 }
 
+/*
+ * dwc2_gadget_isoc_out_stop - leave a descriptor DMA isochronous OUT endpoint
+ * stopped until a request is queued.
+ * @hs_ep: The endpoint, disabled after a BNA, with no request to restart it.
+ *
+ * While the core holds the packet that met the BNA it raises BNA again as
+ * fast as the handler clears it, which keeps the CPU from the function that
+ * would queue the next request. Mask the endpoint's interrupts until
+ * dwc2_gadget_isoc_out_unstop(); a BNA latched meanwhile is then seen with
+ * the new chain enabled and ignored.
+ */
+static void dwc2_gadget_isoc_out_stop(struct dwc2_hsotg_ep *hs_ep)
+{
+	hs_ep->isoc_out_stopped = 1;
+	dwc2_hsotg_ctrl_epint(hs_ep->parent, hs_ep->index, 0, 0);
+}
+
+static void dwc2_gadget_isoc_out_unstop(struct dwc2_hsotg_ep *hs_ep)
+{
+	if (!hs_ep->isoc_out_stopped)
+		return;
+	hs_ep->isoc_out_stopped = 0;
+	dwc2_hsotg_ctrl_epint(hs_ep->parent, hs_ep->index, 0, 1);
+}
+
 /**
  * dwc2_hsotg_tx_fifo_count - return count of TX FIFOs in device mode
  *
@@ -1013,7 +1038,11 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep);
  * packet to land and give its request back. The caller then starts a new
  * chain, which no packet is waiting for.
  *
- * Return: true if the core took descriptor 0.
+ * If the packet has not landed within 100 us, the descriptor is left to the
+ * core: the caller enables the chain as it is, the packet completes as the
+ * first of it, and a BNA on the next descriptor restarts the endpoint again.
+ *
+ * Return: true if the core took descriptor 0 and wrote the packet to it.
  */
 static bool dwc2_gadget_isoc_out_held_packet(struct dwc2_hsotg_ep *hs_ep)
 {
@@ -1038,10 +1067,12 @@ static bool dwc2_gadget_isoc_out_held_packet(struct dwc2_hsotg_ep *hs_ep)
 			break;
 		udelay(1);
 	}
-	if (i == 100)
+	if (i == 100) {
 		dev_warn_ratelimited(hs_ep->parent->dev,
 				     "%s: held packet not written in 100 us\n",
 				     hs_ep->ep.name);
+		return false;
+	}
 
 	/*
 	 * The completion may queue a request. Keep it out of this chain,
@@ -1085,7 +1116,7 @@ restart:
 		 * an empty queue: let the next request queued restart it.
 		 */
 		if (again)
-			hs_ep->isoc_out_stopped = 1;
+			dwc2_gadget_isoc_out_stop(hs_ep);
 		dev_dbg(hsotg->dev, "%s: No requests in queue\n", __func__);
 		return;
 	}
@@ -1152,7 +1183,7 @@ restart:
 		goto restart;
 	}
 
-	hs_ep->isoc_out_stopped = 0;
+	dwc2_gadget_isoc_out_unstop(hs_ep);
 	ctrl = dwc2_readl(hsotg, depctl);
 	ctrl |= DXEPCTL_EPENA | DXEPCTL_CNAK;
 	dwc2_writel(hsotg, ctrl, depctl);
@@ -2426,6 +2457,12 @@ static void dwc2_gadget_restart_isoc_out_ddma(struct dwc2_hsotg_ep *hs_ep)
 	    dwc2_readl(hsotg, DOEPCTL(hs_ep->index)) & DXEPCTL_EPENA)
 		return;
 
+	/*
+	 * Clear the mark first: a request queued from the completion of the
+	 * held packet must only be added to the queue, not start a restart of
+	 * its own inside this one.
+	 */
+	dwc2_gadget_isoc_out_unstop(hs_ep);
 	hs_ep->target_frame = dwc2_hsotg_read_frameno(hsotg);
 	dwc2_gadget_start_isoc_ddma(hs_ep);
 }
@@ -2454,6 +2491,7 @@ static void dwc2_gadget_restart_isoc_out_ddma(struct dwc2_hsotg_ep *hs_ep)
 static void dwc2_gadget_handle_isoc_bna(struct dwc2_hsotg_ep *hs_ep)
 {
 	struct dwc2_hsotg *hsotg = hs_ep->parent;
+	bool running;
 
 	/*
 	 * The core disables an OUT endpoint that raises BNA and goes on
@@ -2473,8 +2511,17 @@ static void dwc2_gadget_handle_isoc_bna(struct dwc2_hsotg_ep *hs_ep)
 	 * may queue a request, and that one must go to the queue only, not
 	 * to a descriptor of the chain that has stopped: for an OUT endpoint
 	 * the core would take descriptor 0 for the packet it holds.
+	 *
+	 * Packets that completed before the BNA but whose XferCompl was not
+	 * yet seen are given back first; the chain is built again from the
+	 * queue below. That is done only while a chain runs: once the state
+	 * has been reset, compl_desc no longer points into the chain the core
+	 * used, and the descriptors there are left over from it.
 	 */
+	running = hs_ep->target_frame != TARGET_FRAME_INITIAL;
 	hs_ep->target_frame = TARGET_FRAME_INITIAL;
+	if (!hs_ep->dir_in && running)
+		dwc2_gadget_complete_isoc_request_ddma(hs_ep);
 	hs_ep->next_desc = 0;
 	hs_ep->compl_desc = 0;
 
@@ -2484,8 +2531,10 @@ static void dwc2_gadget_handle_isoc_bna(struct dwc2_hsotg_ep *hs_ep)
 		return;
 	}
 
-	hs_ep->isoc_out_stopped = list_empty(&hs_ep->queue);
-	dwc2_gadget_restart_isoc_out_ddma(hs_ep);
+	if (list_empty(&hs_ep->queue))
+		dwc2_gadget_isoc_out_stop(hs_ep);
+	else
+		dwc2_gadget_restart_isoc_out_ddma(hs_ep);
 }
 
 /*
@@ -3206,13 +3255,19 @@ static void dwc2_gadget_handle_ep_disabled(struct dwc2_hsotg_ep *hs_ep)
 	 */
 	if (using_desc_dma(hsotg)) {
 		if (!(dwc2_readl(hsotg, epctl_reg) & DXEPCTL_EPENA)) {
+			/* As in dwc2_gadget_handle_isoc_bna(). */
+			bool running = hs_ep->target_frame !=
+				       TARGET_FRAME_INITIAL;
+
 			hs_ep->target_frame = TARGET_FRAME_INITIAL;
+			if (!hs_ep->dir_in && running)
+				dwc2_gadget_complete_isoc_request_ddma(hs_ep);
 			hs_ep->next_desc = 0;
 			hs_ep->compl_desc = 0;
-			if (!hs_ep->dir_in)
-				hs_ep->isoc_out_stopped =
-					list_empty(&hs_ep->queue);
-			dwc2_gadget_restart_isoc_out_ddma(hs_ep);
+			if (!hs_ep->dir_in && list_empty(&hs_ep->queue))
+				dwc2_gadget_isoc_out_stop(hs_ep);
+			else
+				dwc2_gadget_restart_isoc_out_ddma(hs_ep);
 		}
 		return;
 	}
@@ -4702,6 +4757,13 @@ static int dwc2_hsotg_ep_disable(struct usb_ep *ep)
 
 	/* disable endpoint interrupts */
 	dwc2_hsotg_ctrl_epint(hsotg, hs_ep->index, hs_ep->dir_in, 0);
+
+	/*
+	 * A request queued from a completion below must not restart the
+	 * endpoint or go into its descriptor chain.
+	 */
+	hs_ep->isoc_out_stopped = 0;
+	hs_ep->target_frame = TARGET_FRAME_INITIAL;
 
 	/* terminate all requests with shutdown */
 	kill_all_requests(hsotg, hs_ep, -ESHUTDOWN);
