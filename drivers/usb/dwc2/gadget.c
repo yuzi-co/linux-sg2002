@@ -225,9 +225,8 @@ static void dwc2_hsotg_ctrl_epint(struct dwc2_hsotg *hsotg,
  *
  * While the core holds the packet that met the BNA it raises BNA again as
  * fast as the handler clears it, which keeps the CPU from the function that
- * would queue the next request. Mask the endpoint's interrupts until
- * dwc2_gadget_isoc_out_unstop(); a BNA latched meanwhile is then seen with
- * the new chain enabled and ignored.
+ * would queue the next request. Mask the endpoint's interrupts until a
+ * request is queued, see dwc2_gadget_isoc_out_unstop().
  */
 static void dwc2_gadget_isoc_out_stop(struct dwc2_hsotg_ep *hs_ep)
 {
@@ -235,6 +234,18 @@ static void dwc2_gadget_isoc_out_stop(struct dwc2_hsotg_ep *hs_ep)
 	dwc2_hsotg_ctrl_epint(hs_ep->parent, hs_ep->index, 0, 0);
 }
 
+/*
+ * dwc2_gadget_isoc_out_unstop - let the interrupt handler restart a stopped
+ * descriptor DMA isochronous OUT endpoint.
+ * @hs_ep: The endpoint, stopped by dwc2_gadget_isoc_out_stop(), with a
+ * request queued.
+ *
+ * The endpoint is not restarted here: the restart gives back the request that
+ * receives the packet the core holds, and a request must not complete inside
+ * usb_ep_queue(). Unmasking is enough. The core raises BNA for the endpoint
+ * while it holds a packet and OUTTKNEPDIS for the next OUT token otherwise,
+ * and either handler builds the chain again from the queue.
+ */
 static void dwc2_gadget_isoc_out_unstop(struct dwc2_hsotg_ep *hs_ep)
 {
 	if (!hs_ep->isoc_out_stopped)
@@ -1179,18 +1190,19 @@ restart:
 
 	if (!hs_ep->dir_in && !again &&
 	    dwc2_gadget_isoc_out_held_packet(hs_ep)) {
+		/* The endpoint may have been disabled during the giveback. */
+		if (!(dwc2_readl(hsotg, depctl) & DXEPCTL_USBACTEP))
+			return;
 		again = true;
 		goto restart;
 	}
 
-	dwc2_gadget_isoc_out_unstop(hs_ep);
 	ctrl = dwc2_readl(hsotg, depctl);
 	ctrl |= DXEPCTL_EPENA | DXEPCTL_CNAK;
 	dwc2_writel(hsotg, ctrl, depctl);
 }
 
 static bool dwc2_gadget_target_frame_elapsed(struct dwc2_hsotg_ep *hs_ep);
-static void dwc2_gadget_restart_isoc_out_ddma(struct dwc2_hsotg_ep *hs_ep);
 static void dwc2_hsotg_complete_request(struct dwc2_hsotg *hsotg,
 					struct dwc2_hsotg_ep *hs_ep,
 				       struct dwc2_hsotg_req *hs_req,
@@ -1668,10 +1680,9 @@ static int dwc2_hsotg_ep_queue(struct usb_ep *ep, struct usb_request *req,
 		} else if (hs_ep->isoc_out_stopped) {
 			/*
 			 * A BNA stopped this OUT endpoint with nothing to
-			 * restart it with. No OUTTKNEPDIS follows a BNA, so
-			 * start the chain now.
+			 * restart it with.
 			 */
-			dwc2_gadget_restart_isoc_out_ddma(hs_ep);
+			dwc2_gadget_isoc_out_unstop(hs_ep);
 		}
 		return 0;
 	}
@@ -2430,6 +2441,16 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
 				DEV_DMA_ISOC_FRNUM_SHIFT;
 		}
 
+		/*
+		 * Mark the descriptor host busy again. Left as DMA done, it
+		 * would be taken for a new completion once the ring has
+		 * wrapped and the loop reached it before the descriptor was
+		 * filled again: a request queued while the endpoint is being
+		 * restarted goes to the queue only.
+		 */
+		hs_ep->desc_list[hs_ep->compl_desc].status =
+			DEV_DMA_BUFF_STS_HBUSY << DEV_DMA_BUFF_STS_SHIFT;
+
 		dwc2_hsotg_complete_request(hsotg, hs_ep, hs_req, 0);
 
 		hs_ep->compl_desc++;
@@ -2451,18 +2472,17 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
 static void dwc2_gadget_restart_isoc_out_ddma(struct dwc2_hsotg_ep *hs_ep)
 {
 	struct dwc2_hsotg *hsotg = hs_ep->parent;
-
-	if (hs_ep->dir_in || list_empty(&hs_ep->queue) ||
-	    hs_ep->target_frame != TARGET_FRAME_INITIAL ||
-	    dwc2_readl(hsotg, DOEPCTL(hs_ep->index)) & DXEPCTL_EPENA)
-		return;
+	u32 ctrl = dwc2_readl(hsotg, DOEPCTL(hs_ep->index));
 
 	/*
-	 * Clear the mark first: a request queued from the completion of the
-	 * held packet must only be added to the queue, not start a restart of
-	 * its own inside this one.
+	 * USBACTEP is clear if dwc2_hsotg_ep_disable() ran while the lock was
+	 * dropped to give back a request.
 	 */
-	dwc2_gadget_isoc_out_unstop(hs_ep);
+	if (hs_ep->dir_in || list_empty(&hs_ep->queue) ||
+	    hs_ep->target_frame != TARGET_FRAME_INITIAL ||
+	    ctrl & DXEPCTL_EPENA || !(ctrl & DXEPCTL_USBACTEP))
+		return;
+
 	hs_ep->target_frame = dwc2_hsotg_read_frameno(hsotg);
 	dwc2_gadget_start_isoc_ddma(hs_ep);
 }
@@ -2480,7 +2500,7 @@ static void dwc2_gadget_restart_isoc_out_ddma(struct dwc2_hsotg_ep *hs_ep)
  * request at the head of the queue, see dwc2_gadget_isoc_out_held_packet().
  * Giving that request back first would complete it empty, and the packet
  * would land in the next one. With no request queued the endpoint stays
- * stopped until dwc2_hsotg_ep_queue() restarts it.
+ * stopped until one is, see dwc2_gadget_isoc_out_unstop().
  *
  * The Rx FIFO is not flushed for an OUT endpoint. It is shared by all OUT
  * endpoints and the host goes on sending, so a flush here can hit a packet
