@@ -58,6 +58,12 @@ rebased again onto v7.4 and tagged v7.4-ironkvm.1 then.
     bias, six mass storage CD/DVD fixes, the VPSS stride and clock errors,
     and the capture TRY_FMT. Each is its own commit after the series.
  3. The configurations regenerated for 7.4-rc4, and this section.
+ 4. Later commits: two more dwc2 isochronous OUT restart fixes from review
+    and the bench, and "usb: dwc2: fix fifo reinit in
+    dwc2_hsotg_core_init_disconnected" (3424a1e60694, in v7.4-rc5, Cc
+    stable) cherry-picked ahead of the rebase. It flushes the FIFOs only
+    after descriptor DMA is off, so an EP0 BNA cannot hit during a USB
+    reset. The rebase onto v7.4 drops the cherry-pick.
 
 
 ironkvm/7.3 at v7.3-ironkvm.4
