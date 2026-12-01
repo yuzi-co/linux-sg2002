@@ -29,7 +29,7 @@ v<x.y[.z]>-ironkvm.<n>
     moved; a change to the tree gets the next <n>.
 
 
-ironkvm/7.3 at v7.3-ironkvm.4
+ironkvm/7.3 at v7.3-ironkvm.5
 -----------------------------
 
 On top of v7.3, the commits of ironkvm/7.2 (v7.2.9-ironkvm.1) since
@@ -67,6 +67,11 @@ v7.2.9, cherry-picked in order:
     for every packet; the bulk and interrupt restart from where the
     request stopped; and the read-back of the last descriptor of a full
     isochronous chain.
+ 9. (v7.3-ironkvm.5) Two commits: 3424a1e60694 from v7.4-rc5, "usb: dwc2:
+    fix fifo reinit in dwc2_hsotg_core_init_disconnected" (ironkvm-dist
+    #217), until 7.3.y carries it; and the NanoKVM device trees holding
+    the ATX power and reset button pads low until the KVM server drives
+    them (ironkvm-dist #210).
 
 Each patch keeps the author, date and message of its commit on
 ironkvm/7.2. Where a cherry-pick needed a conflict resolved, the message
