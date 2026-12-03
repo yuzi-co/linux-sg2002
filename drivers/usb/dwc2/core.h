@@ -110,6 +110,17 @@ struct dwc2_hsotg_req;
  *                    BNA with no request left to restart it with; its
  *                    interrupts are masked and the next request queued
  *                    restarts it.
+ * @isoc_out_bna: Descriptor DMA isochronous OUT endpoint stopped by a BNA and
+ *                not started since; the core may hold the packet that met
+ *                the BNA.
+ * @isoc_out_restarted: Descriptor DMA isochronous OUT endpoint enabled again
+ *                      after a BNA; a BNA latched before that is still to
+ *                      be seen.
+ * @disable_count: Bumped by dwc2_hsotg_ep_disable(), to tell whether the
+ *                 endpoint was disabled while the lock was dropped.
+ * @isoc_out_drain: Buffer for a descriptor DMA isochronous OUT endpoint to
+ *                  take a packet into that no request is queued for.
+ * @isoc_out_drain_dma: The DMA address of @isoc_out_drain.
  * @frame_overrun: Indicates SOF number overrun in DSTS
  *
  * This is the driver's state for each registered endpoint, allowing it
@@ -150,6 +161,9 @@ struct dwc2_hsotg_ep {
 	unsigned int            send_zlp:1;
 	unsigned int            wedged:1;
 	unsigned int            isoc_out_stopped:1;
+	unsigned int            isoc_out_bna:1;
+	unsigned int            isoc_out_restarted:1;
+	unsigned int            disable_count;
 	unsigned int            target_frame;
 #define TARGET_FRAME_INITIAL   0xFFFFFFFF
 	bool			frame_overrun;
@@ -157,6 +171,9 @@ struct dwc2_hsotg_ep {
 	dma_addr_t		desc_list_dma;
 	struct dwc2_dma_desc	*desc_list;
 	u8			desc_count;
+
+	void			*isoc_out_drain;
+	dma_addr_t		isoc_out_drain_dma;
 
 	unsigned int		next_desc;
 	unsigned int		compl_desc;
@@ -413,6 +430,11 @@ enum dwc2_ep0_state {
  *			1 - Activate the overcurrent detection (default)
  * @g_dma:              Enables gadget dma usage (default: autodetect).
  * @g_dma_desc:         Enables gadget descriptor DMA (default: autodetect).
+ * @g_dma_desc_readback: Read the last descriptor of a chain back before the
+ *			endpoint is enabled, for a CPU whose stores to
+ *			coherent memory can still be in flight when the core
+ *			fetches the descriptor after the MMIO write that
+ *			enables the endpoint (default: false).
  * @g_rx_fifo_size:	The periodic rx fifo size for the device, in
  *			DWORDS from 16-32768 (default: 2048 if
  *			possible, otherwise autodetect).
@@ -506,6 +528,7 @@ struct dwc2_core_params {
 	/* Gadget parameters */
 	bool g_dma;
 	bool g_dma_desc;
+	bool g_dma_desc_readback;
 	u32 g_rx_fifo_size;
 	u32 g_np_tx_fifo_size;
 	u32 g_tx_fifo_size[MAX_EPS_CHANNELS];
