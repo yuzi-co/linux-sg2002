@@ -30,7 +30,7 @@ v<x.y[.z]>-ironkvm.<n>
     moved; a change to the tree gets the next <n>.
 
 
-ironkvm/7.4-rc at v7.4-rc5-ironkvm.3
+ironkvm/7.4-rc at v7.4-rc5-ironkvm.4
 ------------------------------------
 
 ironkvm/7.3 at v7.3-ironkvm.4 rebased onto v7.4-rc4, then onto v7.4-rc5,
@@ -81,6 +81,11 @@ starts ironkvm/7.4 and v7.4-ironkvm.1.
     core holds, also when the endpoint is disabled; descriptor status words
     are written with one store; and a bulk or interrupt IN request is
     restarted after BNA at most three times between completions.
+ 8. (v7.4-rc5-ironkvm.4) The dwc2 fixes from the third review before v4:
+    the drain waits at most 200 us with interrupts off, a timed-out drain
+    keeps descriptor 0 from requests, interrupts of an endpoint disabled
+    meanwhile are dropped, an OUT token restarts a dead isochronous chain,
+    and a bulk IN BNA seen while enabled is restarted on endpoint disable.
 
 
 ironkvm/7.3 at v7.3-ironkvm.4
