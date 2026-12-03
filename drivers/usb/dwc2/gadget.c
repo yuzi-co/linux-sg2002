@@ -227,11 +227,22 @@ static void dwc2_hsotg_ctrl_epint(struct dwc2_hsotg *hsotg,
  * fast as the handler clears it, which keeps the CPU from the function that
  * would queue the next request. Mask the endpoint's interrupts until a
  * request is queued, see dwc2_gadget_isoc_out_unstop().
+ *
+ * A disabled isochronous OUT endpoint still takes the packets the host sends
+ * into the Rx FIFO, which all OUT endpoints share, and in DMA mode nothing
+ * takes them out of it: control transfers on EP0 and bulk OUT transfers stall
+ * behind them. So NAK the endpoint as well, which makes the core drop its
+ * packets; the restart clears the NAK when it enables the endpoint.
  */
 static void dwc2_gadget_isoc_out_stop(struct dwc2_hsotg_ep *hs_ep)
 {
+	struct dwc2_hsotg *hsotg = hs_ep->parent;
+	u32 epctl_reg = DOEPCTL(hs_ep->index);
+
 	hs_ep->isoc_out_stopped = 1;
-	dwc2_hsotg_ctrl_epint(hs_ep->parent, hs_ep->index, 0, 0);
+	dwc2_hsotg_ctrl_epint(hsotg, hs_ep->index, 0, 0);
+	dwc2_writel(hsotg, dwc2_readl(hsotg, epctl_reg) | DXEPCTL_SNAK,
+		    epctl_reg);
 }
 
 /*
@@ -893,20 +904,24 @@ static void dwc2_gadget_fill_nonisoc_xfer_ddma_one(struct dwc2_hsotg_ep *hs_ep,
 /*
  * dwc2_gadget_desc_visible - make descriptors the CPU has just written
  * visible to the core before it is told to fetch them.
+ * @hs_ep: The endpoint of the chain.
  * @desc: The descriptor written last.
  *
  * The core fetches the first descriptor of a chain as soon as the endpoint is
  * enabled. writel() orders the CPU's earlier stores before that MMIO write,
- * but on the SG2002's C906 the stores to coherent (non-cacheable) memory can
- * still be on their way to DRAM when the core reads it, more so while the
- * video pipeline loads the DRAM: the core then finds a descriptor that is not
- * host ready and raises BNA, about 15 us after the enable. Reading the last
- * descriptor back between two full fences waits for the stores to land.
- * Under a host's TEST UNIT READY flood with a 1080p60 stream running, 6200
- * BNAs a minute without it and none with it.
+ * but on the Sophgo CV18XX/SG200X (T-Head C906) the stores to coherent memory
+ * can still be on their way to DRAM when the core reads it. The core then
+ * finds a descriptor that is not host ready and raises BNA. With
+ * g_dma_desc_readback set, reading the last descriptor back between two full
+ * barriers waits for the stores to land.
  */
-static void dwc2_gadget_desc_visible(struct dwc2_dma_desc *desc)
+static void dwc2_gadget_desc_visible(struct dwc2_hsotg_ep *hs_ep,
+				     struct dwc2_dma_desc *desc)
 {
+	if (!hs_ep->parent->params.g_dma_desc_readback)
+		return;
+
+	/* Order the stores to the chain before the load below. */
 	mb();
 	(void)READ_ONCE(desc->status);
 	mb();
@@ -939,7 +954,7 @@ static void dwc2_gadget_config_nonisoc_xfer_ddma(struct dwc2_hsotg_ep *hs_ep,
 	if (!ureq || !ureq->num_sgs) {
 		dwc2_gadget_fill_nonisoc_xfer_ddma_one(hs_ep, &desc,
 			dma_buff, len, true);
-		dwc2_gadget_desc_visible(desc - 1);
+		dwc2_gadget_desc_visible(hs_ep, desc - 1);
 		return;
 	}
 
@@ -952,7 +967,7 @@ static void dwc2_gadget_config_nonisoc_xfer_ddma(struct dwc2_hsotg_ep *hs_ep,
 	}
 
 	hs_ep->desc_count = desc_count;
-	dwc2_gadget_desc_visible(desc - 1);
+	dwc2_gadget_desc_visible(hs_ep, desc - 1);
 }
 
 /*
@@ -1053,11 +1068,15 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep);
  * core: the caller enables the chain as it is, the packet completes as the
  * first of it, and a BNA on the next descriptor restarts the endpoint again.
  *
+ * Only called for the first start after a BNA; a stream that starts on its
+ * first OUT token has no packet held.
+ *
  * Return: true if the core took descriptor 0 and wrote the packet to it.
  */
 static bool dwc2_gadget_isoc_out_held_packet(struct dwc2_hsotg_ep *hs_ep)
 {
 	struct dwc2_dma_desc *desc = &hs_ep->desc_list[0];
+	unsigned int count = hs_ep->disable_count;
 	u32 target_frame;
 	int i;
 
@@ -1093,9 +1112,82 @@ static bool dwc2_gadget_isoc_out_held_packet(struct dwc2_hsotg_ep *hs_ep)
 	target_frame = hs_ep->target_frame;
 	hs_ep->target_frame = TARGET_FRAME_INITIAL;
 	dwc2_gadget_complete_isoc_request_ddma(hs_ep);
-	hs_ep->target_frame = target_frame;
+	/* Unless dwc2_hsotg_ep_disable() ran meanwhile, see the caller. */
+	if (hs_ep->disable_count == count)
+		hs_ep->target_frame = target_frame;
 
 	return true;
+}
+
+#define DWC2_ISOC_OUT_DRAIN_SIZE	1024
+
+/*
+ * dwc2_gadget_isoc_out_drain - take the packet that a stopped isochronous OUT
+ * endpoint holds into a buffer of the driver's own.
+ * @hs_ep: The isochronous OUT endpoint, stopped by a BNA with no request
+ * queued and NAKed, see dwc2_gadget_isoc_out_stop().
+ *
+ * The packet that met the BNA stays at the head of the Rx FIFO, which all OUT
+ * endpoints share, and so may one that arrived before the NAK took effect.
+ * Until the core has written them somewhere, no other OUT packet is taken
+ * from the FIFO: control transfers on EP0 and bulk OUT transfers stall until
+ * a request is queued on this endpoint, which a function that has stopped
+ * streaming may not do for a long time. So point descriptor 0 at a scratch
+ * buffer, let the core write a held packet there as it does for the request
+ * of one, see dwc2_gadget_isoc_out_held_packet(), and drop it, until no
+ * packet is left. No request was there to take them. Descriptor 0 is host
+ * busy again afterwards, so that the completion loop does not take a packet
+ * for a request queued later.
+ */
+static void dwc2_gadget_isoc_out_drain(struct dwc2_hsotg_ep *hs_ep)
+{
+	struct dwc2_hsotg *hsotg = hs_ep->parent;
+	struct dwc2_dma_desc *desc = &hs_ep->desc_list[0];
+	u32 len = min_t(u32, hs_ep->ep.maxpacket, DWC2_ISOC_OUT_DRAIN_SIZE);
+	u32 hbusy = DEV_DMA_BUFF_STS_HBUSY << DEV_DMA_BUFF_STS_SHIFT;
+	u32 mask = 0;
+	int n, i;
+
+	if (!hs_ep->isoc_out_drain)
+		return;
+
+	dwc2_gadget_get_desc_params(hs_ep, &mask);
+	for (n = 0; n < 4; n++) {
+		desc->buf = hs_ep->isoc_out_drain_dma;
+		desc->status = hbusy | DEV_DMA_L |
+			       ((len << DEV_DMA_NBYTES_SHIFT) & mask);
+		dwc2_writel(hsotg, hs_ep->desc_list_dma, DOEPDMA(hs_ep->index));
+		desc->status &= ~DEV_DMA_BUFF_STS_MASK;
+		desc->status |= DEV_DMA_BUFF_STS_HREADY << DEV_DMA_BUFF_STS_SHIFT;
+		dwc2_gadget_desc_visible(hs_ep, desc);
+		/* As in dwc2_gadget_isoc_out_held_packet(). */
+		for (i = 0; i < 10; i++) {
+			if (READ_ONCE(desc->status) >> DEV_DMA_BUFF_STS_SHIFT !=
+			    DEV_DMA_BUFF_STS_HREADY)
+				break;
+			udelay(1);
+		}
+		if (i == 10) {
+			/* No packet left. */
+			desc->status = hbusy;
+			break;
+		}
+
+		for (i = 0; i < 100; i++) {
+			if (READ_ONCE(desc->status) >> DEV_DMA_BUFF_STS_SHIFT ==
+			    DEV_DMA_BUFF_STS_DMADONE)
+				break;
+			udelay(1);
+		}
+		if (i == 100) {
+			dev_warn_ratelimited(hsotg->dev,
+					     "%s: held packet not written in 100 us\n",
+					     hs_ep->ep.name);
+			return;
+		}
+		desc->status = hbusy;
+	}
+	hs_ep->isoc_out_bna = 0;
 }
 
 /*
@@ -1126,8 +1218,10 @@ restart:
 		 * is stopped with nothing to restart it, as after a BNA with
 		 * an empty queue: let the next request queued restart it.
 		 */
-		if (again)
+		if (again) {
 			dwc2_gadget_isoc_out_stop(hs_ep);
+			dwc2_gadget_isoc_out_drain(hs_ep);
+		}
 		dev_dbg(hsotg->dev, "%s: No requests in queue\n", __func__);
 		return;
 	}
@@ -1178,7 +1272,7 @@ restart:
 	 */
 	i = hs_ep->next_desc ? hs_ep->next_desc - 1 :
 			       MAX_DMA_DESC_NUM_HS_ISOC - 1;
-	dwc2_gadget_desc_visible(&hs_ep->desc_list[i]);
+	dwc2_gadget_desc_visible(hs_ep, &hs_ep->desc_list[i]);
 
 	/* write descriptor chain address to control register */
 	dwc2_writel(hsotg, hs_ep->desc_list_dma, dma_reg);
@@ -1186,15 +1280,27 @@ restart:
 	desc = &hs_ep->desc_list[0];
 	desc->status &= ~DEV_DMA_BUFF_STS_MASK;
 	desc->status |= DEV_DMA_BUFF_STS_HREADY << DEV_DMA_BUFF_STS_SHIFT;
-	dwc2_gadget_desc_visible(desc);
+	dwc2_gadget_desc_visible(hs_ep, desc);
 
-	if (!hs_ep->dir_in && !again &&
-	    dwc2_gadget_isoc_out_held_packet(hs_ep)) {
-		/* The endpoint may have been disabled during the giveback. */
-		if (!(dwc2_readl(hsotg, depctl) & DXEPCTL_USBACTEP))
-			return;
-		again = true;
-		goto restart;
+	if (!hs_ep->dir_in && hs_ep->isoc_out_bna && !again) {
+		unsigned int count = hs_ep->disable_count;
+
+		if (dwc2_gadget_isoc_out_held_packet(hs_ep)) {
+			/*
+			 * dwc2_hsotg_ep_disable() may have run while the lock
+			 * was dropped for the giveback, and the endpoint may
+			 * have been enabled again since.
+			 */
+			if (hs_ep->disable_count != count)
+				return;
+			again = true;
+			goto restart;
+		}
+	}
+
+	if (!hs_ep->dir_in) {
+		hs_ep->isoc_out_restarted = hs_ep->isoc_out_bna;
+		hs_ep->isoc_out_bna = 0;
 	}
 
 	ctrl = dwc2_readl(hsotg, depctl);
@@ -2405,6 +2511,7 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
 	struct dwc2_hsotg *hsotg = hs_ep->parent;
 	struct dwc2_hsotg_req *hs_req;
 	struct usb_request *ureq;
+	unsigned int count = hs_ep->disable_count;
 	u32 desc_sts;
 	u32 mask;
 
@@ -2442,16 +2549,26 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
 		}
 
 		/*
-		 * Mark the descriptor host busy again. Left as DMA done, it
-		 * would be taken for a new completion once the ring has
-		 * wrapped and the loop reached it before the descriptor was
-		 * filled again: a request queued while the endpoint is being
-		 * restarted goes to the queue only.
+		 * Mark the descriptor of an OUT endpoint host busy again.
+		 * Left as DMA done, it would be taken for a new completion
+		 * once the ring has wrapped and the loop reached it before
+		 * the descriptor was filled again: a request queued while the
+		 * endpoint is being restarted after a BNA goes to the queue
+		 * only.
 		 */
-		hs_ep->desc_list[hs_ep->compl_desc].status =
-			DEV_DMA_BUFF_STS_HBUSY << DEV_DMA_BUFF_STS_SHIFT;
+		if (!hs_ep->dir_in)
+			hs_ep->desc_list[hs_ep->compl_desc].status =
+				DEV_DMA_BUFF_STS_HBUSY << DEV_DMA_BUFF_STS_SHIFT;
 
 		dwc2_hsotg_complete_request(hsotg, hs_ep, hs_req, 0);
+
+		/*
+		 * The lock was dropped for the giveback. If the endpoint was
+		 * disabled meanwhile, and maybe enabled again, the chain this
+		 * loop walks is gone.
+		 */
+		if (hs_ep->disable_count != count)
+			return;
 
 		hs_ep->compl_desc++;
 		if (hs_ep->compl_desc > (MAX_DMA_DESC_NUM_HS_ISOC - 1))
@@ -2472,19 +2589,59 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
 static void dwc2_gadget_restart_isoc_out_ddma(struct dwc2_hsotg_ep *hs_ep)
 {
 	struct dwc2_hsotg *hsotg = hs_ep->parent;
-	u32 ctrl = dwc2_readl(hsotg, DOEPCTL(hs_ep->index));
 
-	/*
-	 * USBACTEP is clear if dwc2_hsotg_ep_disable() ran while the lock was
-	 * dropped to give back a request.
-	 */
-	if (hs_ep->dir_in || list_empty(&hs_ep->queue) ||
+	if (list_empty(&hs_ep->queue) ||
 	    hs_ep->target_frame != TARGET_FRAME_INITIAL ||
-	    ctrl & DXEPCTL_EPENA || !(ctrl & DXEPCTL_USBACTEP))
+	    dwc2_readl(hsotg, DOEPCTL(hs_ep->index)) & DXEPCTL_EPENA)
 		return;
 
 	hs_ep->target_frame = dwc2_hsotg_read_frameno(hsotg);
 	dwc2_gadget_start_isoc_ddma(hs_ep);
+}
+
+/*
+ * dwc2_gadget_isoc_out_bna_reset - put a descriptor DMA isochronous OUT
+ * endpoint that the core stopped back in its initial state.
+ * @hs_ep: The isochronous OUT endpoint.
+ * @start: Build the chain again from the queue and enable it, or mark the
+ *         endpoint stopped if nothing is queued.
+ *
+ * The state is reset before anything is given back. A completion may queue a
+ * request, and that one must go to the queue only, not to a descriptor of the
+ * chain that has stopped: the core would take descriptor 0 for the packet it
+ * holds, see dwc2_gadget_isoc_out_held_packet().
+ *
+ * Packets that completed before the BNA but whose XferCompl was not yet seen
+ * are given back first, so that the new chain does not reuse their requests.
+ * That is done only while a chain runs: once the state has been reset,
+ * compl_desc no longer points into the chain the core used.
+ */
+static void dwc2_gadget_isoc_out_bna_reset(struct dwc2_hsotg_ep *hs_ep,
+					   bool start)
+{
+	unsigned int count = hs_ep->disable_count;
+	bool running = hs_ep->target_frame != TARGET_FRAME_INITIAL;
+
+	hs_ep->isoc_out_restarted = 0;
+	hs_ep->target_frame = TARGET_FRAME_INITIAL;
+	if (running) {
+		dwc2_gadget_complete_isoc_request_ddma(hs_ep);
+		/* Disabled while the lock was dropped for a giveback. */
+		if (hs_ep->disable_count != count)
+			return;
+	}
+	hs_ep->next_desc = 0;
+	hs_ep->compl_desc = 0;
+	hs_ep->isoc_out_bna = 1;
+
+	if (!start)
+		return;
+	if (list_empty(&hs_ep->queue)) {
+		dwc2_gadget_isoc_out_stop(hs_ep);
+		dwc2_gadget_isoc_out_drain(hs_ep);
+	} else {
+		dwc2_gadget_restart_isoc_out_ddma(hs_ep);
+	}
 }
 
 /*
@@ -2511,50 +2668,38 @@ static void dwc2_gadget_restart_isoc_out_ddma(struct dwc2_hsotg_ep *hs_ep)
 static void dwc2_gadget_handle_isoc_bna(struct dwc2_hsotg_ep *hs_ep)
 {
 	struct dwc2_hsotg *hsotg = hs_ep->parent;
-	bool running;
+	bool start = true;
+
+	if (hs_ep->dir_in) {
+		dwc2_hsotg_complete_request(hsotg, hs_ep, get_ep_head(hs_ep),
+					    0);
+		hs_ep->target_frame = TARGET_FRAME_INITIAL;
+		hs_ep->next_desc = 0;
+		hs_ep->compl_desc = 0;
+		return;
+	}
 
 	/*
 	 * The core disables an OUT endpoint that raises BNA and goes on
 	 * raising BNA for it until it is enabled again. So a BNA can be
 	 * latched between the moment the interrupt handler clears DOEPINT and
-	 * the restart below, and is then seen with the new chain running.
-	 * Leave that chain alone. If the endpoint is still about to be
-	 * disabled, the endpoint-disabled interrupt or the next BNA restarts
-	 * it.
-	 */
-	if (!hs_ep->dir_in &&
-	    dwc2_readl(hsotg, DOEPCTL(hs_ep->index)) & DXEPCTL_EPENA)
-		return;
-
-	/*
-	 * Reset the state before the request is given back. Its completion
-	 * may queue a request, and that one must go to the queue only, not
-	 * to a descriptor of the chain that has stopped: for an OUT endpoint
-	 * the core would take descriptor 0 for the packet it holds.
+	 * the restart, and is then seen with the new chain running. Leave
+	 * that chain alone.
 	 *
-	 * Packets that completed before the BNA but whose XferCompl was not
-	 * yet seen are given back first; the chain is built again from the
-	 * queue below. That is done only while a chain runs: once the state
-	 * has been reset, compl_desc no longer points into the chain the core
-	 * used, and the descriptors there are left over from it.
+	 * A BNA seen with the endpoint enabled and no restart before it means
+	 * that the core has not cleared EPENA yet. Reset the state as for any
+	 * BNA, but leave the restart to the endpoint-disabled or OUT token
+	 * interrupt that follows once it has.
 	 */
-	running = hs_ep->target_frame != TARGET_FRAME_INITIAL;
-	hs_ep->target_frame = TARGET_FRAME_INITIAL;
-	if (!hs_ep->dir_in && running)
-		dwc2_gadget_complete_isoc_request_ddma(hs_ep);
-	hs_ep->next_desc = 0;
-	hs_ep->compl_desc = 0;
-
-	if (hs_ep->dir_in) {
-		dwc2_hsotg_complete_request(hsotg, hs_ep, get_ep_head(hs_ep),
-					    0);
-		return;
+	if (dwc2_readl(hsotg, DOEPCTL(hs_ep->index)) & DXEPCTL_EPENA) {
+		if (hs_ep->isoc_out_restarted) {
+			hs_ep->isoc_out_restarted = 0;
+			return;
+		}
+		start = false;
 	}
 
-	if (list_empty(&hs_ep->queue))
-		dwc2_gadget_isoc_out_stop(hs_ep);
-	else
-		dwc2_gadget_restart_isoc_out_ddma(hs_ep);
+	dwc2_gadget_isoc_out_bna_reset(hs_ep, start);
 }
 
 /*
@@ -2613,7 +2758,16 @@ static void dwc2_gadget_wait_desc_done(struct dwc2_hsotg_ep *hs_ep)
  * This is done only while the first descriptor of the chain is still host
  * ready. If the core has taken it, a part of the chain has been transferred
  * that the request does not account for yet, and starting again would
- * transfer that part twice.
+ * transfer that part twice. A scatter-gather request is only started again
+ * from its beginning: dwc2_gadget_config_nonisoc_xfer_ddma() builds its chain
+ * from the first entry of the list.
+ *
+ * It is done for IN endpoints only. An OUT endpoint that raised BNA may hold
+ * a packet it has acknowledged already and write it to the first descriptor
+ * as soon as that is host ready, as an isochronous OUT endpoint does, see
+ * dwc2_gadget_isoc_out_held_packet(). Filling the descriptor anew could then
+ * race with that write and lose the packet. A BNA on an OUT endpoint is only
+ * reported.
  */
 static void dwc2_gadget_handle_nonisoc_bna(struct dwc2_hsotg_ep *hs_ep,
 					   u32 ints)
@@ -2624,7 +2778,9 @@ static void dwc2_gadget_handle_nonisoc_bna(struct dwc2_hsotg_ep *hs_ep,
 					DOEPCTL(hs_ep->index);
 	u32 epctl = dwc2_readl(hsotg, epctl_reg);
 	u32 status = hs_ep->desc_list ? READ_ONCE(hs_ep->desc_list[0].status) : 0;
-	bool restart = hs_req && !hs_ep->halted && hs_ep->desc_list &&
+	bool restart = hs_ep->dir_in && hs_req && !hs_ep->halted &&
+		       hs_ep->desc_list &&
+		       (!hs_req->req.num_sgs || !hs_req->req.actual) &&
 		       !(epctl & (DXEPCTL_EPENA | DXEPCTL_STALL)) &&
 		       status >> DEV_DMA_BUFF_STS_SHIFT == DEV_DMA_BUFF_STS_HREADY;
 
@@ -3243,7 +3399,15 @@ static void dwc2_gadget_handle_ep_disabled(struct dwc2_hsotg_ep *hs_ep)
 	if (dir_in) {
 		int epctl = dwc2_readl(hsotg, epctl_reg);
 
-		dwc2_hsotg_txfifo_flush(hsotg, hs_ep->fifo_index);
+		/*
+		 * A bulk or interrupt endpoint in descriptor DMA mode that is
+		 * enabled again was restarted after a BNA, see
+		 * dwc2_gadget_handle_nonisoc_bna(). Its TxFIFO holds the data
+		 * of the restarted request.
+		 */
+		if (!using_desc_dma(hsotg) || !idx || hs_ep->isochronous ||
+		    !(epctl & DXEPCTL_EPENA))
+			dwc2_hsotg_txfifo_flush(hsotg, hs_ep->fifo_index);
 
 		if ((epctl & DXEPCTL_STALL) && (epctl & DXEPCTL_EPTYPE_BULK)) {
 			int dctl = dwc2_readl(hsotg, DCTL);
@@ -3263,32 +3427,21 @@ static void dwc2_gadget_handle_ep_disabled(struct dwc2_hsotg_ep *hs_ep)
 		return;
 
 	/*
-	 * In descriptor DMA the requests sit in the descriptor chain rather
-	 * than one per frame, so the frame by frame completion below does not
-	 * apply. The core disables an isochronous endpoint by itself when it
-	 * meets a descriptor that was not filled in time (BNA). Put such an
-	 * endpoint back in its initial state and build the chain again from
-	 * the queue: at once for OUT, on the next NAK for IN. The loop below
-	 * would move target_frame off TARGET_FRAME_INITIAL, which tells the
-	 * token handlers that a chain runs: the endpoint then stays disabled
-	 * for good, and every request queued again goes into a dead chain.
+	 * In descriptor DMA the requests of an OUT endpoint sit in the
+	 * descriptor chain rather than one per frame, so the frame by frame
+	 * completion below does not apply. The core disables an isochronous
+	 * OUT endpoint by itself when it meets a descriptor that was not
+	 * filled in time (BNA). Put such an endpoint back in its initial state
+	 * and build the chain again from the queue, as the BNA handler does.
+	 * The loop below would move target_frame off TARGET_FRAME_INITIAL,
+	 * which tells the OUT token handler that a chain runs: the endpoint
+	 * then stays disabled for good, and every request queued again goes
+	 * into a dead chain. If the BNA handler has restarted the endpoint
+	 * already, it is enabled and left alone.
 	 */
-	if (using_desc_dma(hsotg)) {
-		if (!(dwc2_readl(hsotg, epctl_reg) & DXEPCTL_EPENA)) {
-			/* As in dwc2_gadget_handle_isoc_bna(). */
-			bool running = hs_ep->target_frame !=
-				       TARGET_FRAME_INITIAL;
-
-			hs_ep->target_frame = TARGET_FRAME_INITIAL;
-			if (!hs_ep->dir_in && running)
-				dwc2_gadget_complete_isoc_request_ddma(hs_ep);
-			hs_ep->next_desc = 0;
-			hs_ep->compl_desc = 0;
-			if (!hs_ep->dir_in && list_empty(&hs_ep->queue))
-				dwc2_gadget_isoc_out_stop(hs_ep);
-			else
-				dwc2_gadget_restart_isoc_out_ddma(hs_ep);
-		}
+	if (using_desc_dma(hsotg) && !dir_in) {
+		if (!(dwc2_readl(hsotg, epctl_reg) & DXEPCTL_EPENA))
+			dwc2_gadget_isoc_out_bna_reset(hs_ep, true);
 		return;
 	}
 
@@ -3542,16 +3695,14 @@ static void dwc2_hsotg_epint(struct dwc2_hsotg *hsotg, unsigned int idx,
 	}
 
 	/*
-	 * Handle BNA before the endpoint-disabled, OUT token and NAK
-	 * interrupts that can come with it. Those handlers start a new chain
-	 * for an isochronous endpoint in descriptor DMA mode, and the BNA
-	 * handler must not then give back a request of the running chain and
-	 * reset the endpoint state under it.
+	 * Handle BNA of an isochronous OUT endpoint before the
+	 * endpoint-disabled and OUT token interrupts that can come with it.
+	 * Those handlers start a new chain in descriptor DMA mode, and the BNA
+	 * handler must not then reset the endpoint state under it.
 	 */
-	if (ints & DXEPINT_BNAINTR) {
+	if ((ints & DXEPINT_BNAINTR) && hs_ep->isochronous && !dir_in) {
 		dev_dbg(hsotg->dev, "%s: BNA interrupt\n", __func__);
-		if (hs_ep->isochronous)
-			dwc2_gadget_handle_isoc_bna(hs_ep);
+		dwc2_gadget_handle_isoc_bna(hs_ep);
 	}
 
 	if (ints & DXEPINT_EPDISBLD)
@@ -3611,6 +3762,12 @@ static void dwc2_hsotg_epint(struct dwc2_hsotg *hsotg, unsigned int idx,
 
 	if (ints & DXEPINT_BACK2BACKSETUP)
 		dev_dbg(hsotg->dev, "%s: B2BSetup/INEPNakEff\n", __func__);
+
+	if ((ints & DXEPINT_BNAINTR) && (!hs_ep->isochronous || dir_in)) {
+		dev_dbg(hsotg->dev, "%s: BNA interrupt\n", __func__);
+		if (hs_ep->isochronous)
+			dwc2_gadget_handle_isoc_bna(hs_ep);
+	}
 
 	/*
 	 * A bulk or interrupt endpoint is restarted here, after the
@@ -4579,6 +4736,19 @@ static int dwc2_hsotg_ep_enable(struct usb_ep *ep,
 		}
 	}
 
+	/* See dwc2_gadget_isoc_out_drain() */
+	if (using_desc_dma(hsotg) && ep_type == USB_ENDPOINT_XFER_ISOC &&
+	    !dir_in && !hs_ep->isoc_out_drain) {
+		hs_ep->isoc_out_drain =
+			dmam_alloc_coherent(hsotg->dev, DWC2_ISOC_OUT_DRAIN_SIZE,
+					    &hs_ep->isoc_out_drain_dma,
+					    GFP_ATOMIC);
+		if (!hs_ep->isoc_out_drain) {
+			ret = -ENOMEM;
+			goto error2;
+		}
+	}
+
 	spin_lock_irqsave(&hsotg->lock, flags);
 
 	epctrl &= ~(DXEPCTL_EPTYPE_MASK | DXEPCTL_MPS_MASK);
@@ -4610,6 +4780,8 @@ static int dwc2_hsotg_ep_enable(struct usb_ep *ep,
 		hs_ep->next_desc = 0;
 		hs_ep->compl_desc = 0;
 		hs_ep->isoc_out_stopped = 0;
+		hs_ep->isoc_out_bna = 0;
+		hs_ep->isoc_out_restarted = 0;
 		if (dir_in) {
 			hs_ep->periodic = 1;
 			mask = dwc2_readl(hsotg, DIEPMSK);
@@ -4780,10 +4952,14 @@ static int dwc2_hsotg_ep_disable(struct usb_ep *ep)
 
 	/*
 	 * A request queued from a completion below must not restart the
-	 * endpoint or go into its descriptor chain.
+	 * endpoint or go into its descriptor chain. The count tells a
+	 * giveback that dropped the lock that the endpoint went away.
 	 */
 	hs_ep->isoc_out_stopped = 0;
+	hs_ep->isoc_out_bna = 0;
+	hs_ep->isoc_out_restarted = 0;
 	hs_ep->target_frame = TARGET_FRAME_INITIAL;
+	hs_ep->disable_count++;
 
 	/* terminate all requests with shutdown */
 	kill_all_requests(hsotg, hs_ep, -ESHUTDOWN);

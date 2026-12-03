@@ -713,6 +713,7 @@ static int params_show(struct seq_file *seq, void *v)
 	print_param(seq, p, host_dma);
 	print_param(seq, p, g_dma);
 	print_param(seq, p, g_dma_desc);
+	print_param(seq, p, g_dma_desc_readback);
 	print_param(seq, p, g_rx_fifo_size);
 	print_param(seq, p, g_np_tx_fifo_size);
 
