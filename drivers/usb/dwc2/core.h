@@ -121,6 +121,8 @@ struct dwc2_hsotg_req;
  * @isoc_out_drain: Buffer for a descriptor DMA isochronous OUT endpoint to
  *                  take a packet into that no request is queued for.
  * @isoc_out_drain_dma: The DMA address of @isoc_out_drain.
+ * @bna_restarts: Restarts of the current request of a bulk or interrupt IN
+ *                endpoint after a BNA in descriptor DMA mode.
  * @frame_overrun: Indicates SOF number overrun in DSTS
  *
  * This is the driver's state for each registered endpoint, allowing it
@@ -164,6 +166,7 @@ struct dwc2_hsotg_ep {
 	unsigned int            isoc_out_bna:1;
 	unsigned int            isoc_out_restarted:1;
 	unsigned int            disable_count;
+	u8                      bna_restarts;
 	unsigned int            target_frame;
 #define TARGET_FRAME_INITIAL   0xFFFFFFFF
 	bool			frame_overrun;
