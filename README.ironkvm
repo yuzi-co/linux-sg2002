@@ -30,7 +30,7 @@ v<x.y[.z]>-ironkvm.<n>
     moved; a change to the tree gets the next <n>.
 
 
-ironkvm/7.4-rc at v7.4-rc5-ironkvm.1
+ironkvm/7.4-rc at v7.4-rc5-ironkvm.2
 ------------------------------------
 
 ironkvm/7.3 at v7.3-ironkvm.4 rebased onto v7.4-rc4, then onto v7.4-rc5,
@@ -70,6 +70,12 @@ starts ironkvm/7.4 and v7.4-ironkvm.1.
     The ATX button pads are held low as in v7.3-ironkvm.5 (#210), here
     with a plain bias-pull-down: "pinctrl: sophgo: cv18xx: make the bias
     settings mutually exclusive" clears the pull-up.
+ 6. (v7.4-rc5-ironkvm.2) The dwc2 descriptor DMA fixes from the review
+    of the upstream series before v4: an isochronous OUT endpoint stopped
+    with no request queued is NAKed and its held packets dropped, so EP0
+    and bulk OUT no longer stall behind them; SMP-safe givebacks; bulk BNA
+    restarts on IN only; and the descriptor read-back behind the new
+    g_dma_desc_readback parameter.
 
 
 ironkvm/7.3 at v7.3-ironkvm.4
