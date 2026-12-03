@@ -116,6 +116,9 @@ struct dwc2_hsotg_req;
  * @isoc_out_restarted: Descriptor DMA isochronous OUT endpoint enabled again
  *                      after a BNA; a BNA latched before that is still to
  *                      be seen.
+ * @isoc_out_drain_busy: Descriptor 0 of a descriptor DMA isochronous OUT
+ *                       endpoint was taken by the core for a packet to drop
+ *                       and has not been written back yet.
  * @disable_count: Bumped by dwc2_hsotg_ep_disable(), to tell whether the
  *                 endpoint was disabled while the lock was dropped.
  * @isoc_out_drain: Buffer for a descriptor DMA isochronous OUT endpoint to
@@ -123,6 +126,11 @@ struct dwc2_hsotg_req;
  * @isoc_out_drain_dma: The DMA address of @isoc_out_drain.
  * @bna_restarts: Restarts of the current request of a bulk or interrupt IN
  *                endpoint after a BNA in descriptor DMA mode.
+ * @bna_pending: A BNA of a bulk or interrupt IN endpoint was seen with the
+ *               endpoint still enabled; it is restarted on the endpoint
+ *               disabled interrupt.
+ * @bna_restarted: A bulk or interrupt IN endpoint was restarted after a BNA;
+ *                 its TxFIFO holds the data of the restarted request.
  * @frame_overrun: Indicates SOF number overrun in DSTS
  *
  * This is the driver's state for each registered endpoint, allowing it
@@ -165,8 +173,11 @@ struct dwc2_hsotg_ep {
 	unsigned int            isoc_out_stopped:1;
 	unsigned int            isoc_out_bna:1;
 	unsigned int            isoc_out_restarted:1;
+	unsigned int            isoc_out_drain_busy:1;
 	unsigned int            disable_count;
 	u8                      bna_restarts;
+	unsigned int            bna_pending:1;
+	unsigned int            bna_restarted:1;
 	unsigned int            target_frame;
 #define TARGET_FRAME_INITIAL   0xFFFFFFFF
 	bool			frame_overrun;
