@@ -25,16 +25,19 @@ vendor/<x.y>
 
 v<x.y[.z]>-ironkvm.<n>
     A commit IronKVM builds. <x.y[.z]> is the upstream release tag under it and
-    <n> counts the IronKVM releases on that base, from 1. A tag is never
+    <n> counts the IronKVM releases on that base, from 1. On a release
+    candidate the base is the candidate's tag, as in v7.4-rc5-ironkvm.1. A tag is never
     moved; a change to the tree gets the next <n>.
 
 
-ironkvm/7.4-rc
---------------
+ironkvm/7.4-rc at v7.4-rc5-ironkvm.1
+------------------------------------
 
-A work branch, not tagged: ironkvm/7.3 at v7.3-ironkvm.4 rebased onto
-v7.4-rc4, so that the series is tested on 7.4 before the release. It is
-rebased again onto v7.4 and tagged v7.4-ironkvm.1 then.
+ironkvm/7.3 at v7.3-ironkvm.4 rebased onto v7.4-rc4, then onto v7.4-rc5,
+so that IronKVM runs 7.4 before the release. A tag on a release candidate
+names it: v7.4-rc5-ironkvm.1 is the series on v7.4-rc5. The branch is
+rebased onto each later candidate IronKVM moves to, and onto v7.4, which
+starts ironkvm/7.4 and v7.4-ironkvm.1.
 
  1. The commits of ironkvm/7.3 since v7.3, cherry-picked in order. 7.4
     changed five interfaces the series uses: the v4l2 set_fmt pad op takes
@@ -59,11 +62,14 @@ rebased again onto v7.4 and tagged v7.4-ironkvm.1 then.
     and the capture TRY_FMT. Each is its own commit after the series.
  3. The configurations regenerated for 7.4-rc4, and this section.
  4. Later commits: two more dwc2 isochronous OUT restart fixes from review
-    and the bench, and "usb: dwc2: fix fifo reinit in
-    dwc2_hsotg_core_init_disconnected" (3424a1e60694, in v7.4-rc5, Cc
-    stable) cherry-picked ahead of the rebase. It flushes the FIFOs only
-    after descriptor DMA is off, so an EP0 BNA cannot hit during a USB
-    reset. The rebase onto v7.4 drops the cherry-pick.
+    and the bench.
+ 5. (v7.4-rc5-ironkvm.1) The rebase onto v7.4-rc5. It drops the
+    cherry-pick of "usb: dwc2: fix fifo reinit in
+    dwc2_hsotg_core_init_disconnected", which v7.4-rc5 has as
+    3424a1e60694, and the configurations are regenerated for v7.4-rc5.
+    The ATX button pads are held low as in v7.3-ironkvm.5 (#210), here
+    with a plain bias-pull-down: "pinctrl: sophgo: cv18xx: make the bias
+    settings mutually exclusive" clears the pull-up.
 
 
 ironkvm/7.3 at v7.3-ironkvm.4
