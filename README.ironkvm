@@ -30,7 +30,7 @@ v<x.y[.z]>-ironkvm.<n>
     moved; a change to the tree gets the next <n>.
 
 
-ironkvm/7.4-rc at v7.4-rc5-ironkvm.2
+ironkvm/7.4-rc at v7.4-rc5-ironkvm.3
 ------------------------------------
 
 ironkvm/7.3 at v7.3-ironkvm.4 rebased onto v7.4-rc4, then onto v7.4-rc5,
@@ -76,6 +76,11 @@ starts ironkvm/7.4 and v7.4-ironkvm.1.
     and bulk OUT no longer stall behind them; SMP-safe givebacks; bulk BNA
     restarts on IN only; and the descriptor read-back behind the new
     g_dma_desc_readback parameter.
+ 7. (v7.4-rc5-ironkvm.3) The dwc2 fixes from the second review before v4:
+    the drain of a stopped isochronous OUT endpoint takes every packet the
+    core holds, also when the endpoint is disabled; descriptor status words
+    are written with one store; and a bulk or interrupt IN request is
+    restarted after BNA at most three times between completions.
 
 
 ironkvm/7.3 at v7.3-ironkvm.4
