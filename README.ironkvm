@@ -30,7 +30,7 @@ v<x.y[.z]>-ironkvm.<n>
     moved; a change to the tree gets the next <n>.
 
 
-ironkvm/7.4-rc at v7.4-rc5-ironkvm.4
+ironkvm/7.4-rc at v7.4-rc5-ironkvm.5
 ------------------------------------
 
 ironkvm/7.3 at v7.3-ironkvm.4 rebased onto v7.4-rc4, then onto v7.4-rc5,
@@ -86,6 +86,11 @@ starts ironkvm/7.4 and v7.4-ironkvm.1.
     keeps descriptor 0 from requests, interrupts of an endpoint disabled
     meanwhile are dropped, an OUT token restarts a dead isochronous chain,
     and a bulk IN BNA seen while enabled is restarted on endpoint disable.
+ 9. (v7.4-rc5-ironkvm.5) The dwc2 fixes from the fourth review before v4:
+    endpoint disable drains a stopped isochronous OUT endpoint for up to
+    2 ms, the BNA state is forgotten on disable and enable, disconnect
+    bumps the disable count, and a restarted bulk IN endpoint skips the
+    TxFIFO flush only for its own pending endpoint-disabled interrupt.
 
 
 ironkvm/7.3 at v7.3-ironkvm.4
