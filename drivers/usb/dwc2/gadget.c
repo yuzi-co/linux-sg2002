@@ -1148,6 +1148,8 @@ static bool dwc2_gadget_isoc_out_held_packet(struct dwc2_hsotg_ep *hs_ep)
 #define DWC2_ISOC_OUT_DRAIN_SIZE	1024
 /* Time one drain may spend waiting for packets, with interrupts off. */
 #define DWC2_ISOC_OUT_DRAIN_US		200
+/* The same when the endpoint is disabled, and no BNA comes to drain on. */
+#define DWC2_ISOC_OUT_DRAIN_DISABLE_US	2000
 
 /*
  * dwc2_gadget_isoc_out_drain_settled - see whether descriptor 0 is free again
@@ -1181,6 +1183,7 @@ static bool dwc2_gadget_isoc_out_drain_settled(struct dwc2_hsotg_ep *hs_ep)
  * OUT endpoint holds into a buffer of the driver's own.
  * @hs_ep: The isochronous OUT endpoint, disabled after a BNA with no request
  * to restart it with, and NAKed.
+ * @budget: The time in microseconds the drain may wait in all.
  *
  * The packet that met the BNA stays at the head of the Rx FIFO, which all OUT
  * endpoints share, and so may the ones that arrived before the NAK took
@@ -1192,8 +1195,9 @@ static bool dwc2_gadget_isoc_out_drain_settled(struct dwc2_hsotg_ep *hs_ep)
  * request of one, see dwc2_gadget_isoc_out_held_packet(), and drop it, until
  * the core takes the descriptor no more. No request was there to take them.
  *
- * This runs with interrupts off, so it stops waiting after
- * DWC2_ISOC_OUT_DRAIN_US in all. If packets are left then, the endpoint stays
+ * This runs with interrupts off, so it stops waiting after @budget in all,
+ * DWC2_ISOC_OUT_DRAIN_US from the interrupt handler. If packets are left then,
+ * the endpoint stays
  * marked as after a BNA, and for a stopped endpoint its interrupts are left
  * unmasked: the core raises BNA again for the packet it holds, and the
  * handler drains on. If the core took a descriptor but has not written it,
@@ -1203,7 +1207,8 @@ static bool dwc2_gadget_isoc_out_drain_settled(struct dwc2_hsotg_ep *hs_ep)
  * Descriptor 0 is host busy again afterwards, so that the completion loop
  * does not take a packet for a request queued later.
  */
-static void dwc2_gadget_isoc_out_drain(struct dwc2_hsotg_ep *hs_ep)
+static void dwc2_gadget_isoc_out_drain(struct dwc2_hsotg_ep *hs_ep,
+				       unsigned int budget)
 {
 	struct dwc2_hsotg *hsotg = hs_ep->parent;
 	struct dwc2_dma_desc *desc = &hs_ep->desc_list[0];
@@ -1218,7 +1223,7 @@ static void dwc2_gadget_isoc_out_drain(struct dwc2_hsotg_ep *hs_ep)
 
 	dwc2_gadget_get_desc_params(hs_ep, &mask);
 	/* A packet may take 110 us: do not start one past the budget. */
-	while (waited + 110 <= DWC2_ISOC_OUT_DRAIN_US) {
+	while (waited + 110 <= budget) {
 		desc->buf = hs_ep->isoc_out_drain_dma;
 		WRITE_ONCE(desc->status, hbusy | DEV_DMA_L |
 			   ((len << DEV_DMA_NBYTES_SHIFT) & mask));
@@ -1242,6 +1247,30 @@ static void dwc2_gadget_isoc_out_drain(struct dwc2_hsotg_ep *hs_ep)
 
 	if (hs_ep->isoc_out_stopped)
 		dwc2_hsotg_ctrl_epint(hsotg, hs_ep->index, 0, 1);
+}
+
+/*
+ * dwc2_gadget_bna_state_reset - forget the BNA state of an endpoint that goes
+ * away.
+ * @hs_ep: The endpoint.
+ *
+ * Descriptor 0 of an isochronous OUT endpoint that a drain left with the core
+ * is taken back as well: after the endpoint is disabled, or the core reset,
+ * it may never read DMA done, and dwc2_gadget_start_isoc_ddma() would wait
+ * for that for good. dwc2_hsotg_disconnect() leaves the state alone, so that
+ * dwc2_hsotg_ep_disable() still drains an endpoint that holds packets.
+ */
+static void dwc2_gadget_bna_state_reset(struct dwc2_hsotg_ep *hs_ep)
+{
+	hs_ep->isoc_out_stopped = 0;
+	hs_ep->isoc_out_bna = 0;
+	hs_ep->isoc_out_restarted = 0;
+	if (hs_ep->isoc_out_drain_busy && hs_ep->desc_list)
+		WRITE_ONCE(hs_ep->desc_list[0].status,
+			   DEV_DMA_BUFF_STS_HBUSY << DEV_DMA_BUFF_STS_SHIFT);
+	hs_ep->isoc_out_drain_busy = 0;
+	hs_ep->bna_pending = 0;
+	hs_ep->bna_restarted = 0;
 }
 
 /*
@@ -1274,7 +1303,7 @@ restart:
 		 */
 		if (again) {
 			dwc2_gadget_isoc_out_stop(hs_ep);
-			dwc2_gadget_isoc_out_drain(hs_ep);
+			dwc2_gadget_isoc_out_drain(hs_ep, DWC2_ISOC_OUT_DRAIN_US);
 		}
 		dev_dbg(hsotg->dev, "%s: No requests in queue\n", __func__);
 		return;
@@ -2710,7 +2739,7 @@ static void dwc2_gadget_isoc_out_bna_reset(struct dwc2_hsotg_ep *hs_ep,
 		return;
 	if (list_empty(&hs_ep->queue)) {
 		dwc2_gadget_isoc_out_stop(hs_ep);
-		dwc2_gadget_isoc_out_drain(hs_ep);
+		dwc2_gadget_isoc_out_drain(hs_ep, DWC2_ISOC_OUT_DRAIN_US);
 	} else {
 		dwc2_gadget_restart_isoc_out_ddma(hs_ep);
 	}
@@ -2898,7 +2927,12 @@ static void dwc2_gadget_handle_nonisoc_bna(struct dwc2_hsotg_ep *hs_ep,
 		return;
 	}
 	hs_ep->bna_restarts++;
-	hs_ep->bna_restarted = 1;
+	/*
+	 * An endpoint-disabled interrupt latched for this BNA and not handled
+	 * yet must not flush the data of the restarted request.
+	 */
+	hs_ep->bna_restarted = !(ints & DXEPINT_EPDISBLD) &&
+		(dwc2_readl(hsotg, DIEPINT(hs_ep->index)) & DXEPINT_EPDISBLD);
 
 	dev_warn_ratelimited(hsotg->dev,
 			     "%s: BNA, DxEPINT %08x DxEPCTL %08x descriptor %08x, request restarted\n",
@@ -3515,10 +3549,10 @@ static void dwc2_gadget_handle_ep_disabled(struct dwc2_hsotg_ep *hs_ep)
 		 * dwc2_gadget_handle_nonisoc_bna(), has the data of the
 		 * restarted request in its TxFIFO already.
 		 */
-		if (hs_ep->bna_restarted)
-			hs_ep->bna_restarted = 0;
-		else
+		if (!hs_ep->bna_restarted || hs_ep->halted ||
+		    (epctl & DXEPCTL_STALL))
 			dwc2_hsotg_txfifo_flush(hsotg, hs_ep->fifo_index);
+		hs_ep->bna_restarted = 0;
 
 		if ((epctl & DXEPCTL_STALL) && (epctl & DXEPCTL_EPTYPE_BULK)) {
 			int dctl = dwc2_readl(hsotg, DCTL);
@@ -3554,10 +3588,12 @@ static void dwc2_gadget_handle_ep_disabled(struct dwc2_hsotg_ep *hs_ep)
 	 * which tells the OUT token handler that a chain runs: the endpoint
 	 * then stays disabled for good, and every request queued again goes
 	 * into a dead chain. If the BNA handler has restarted the endpoint
-	 * already, it is enabled and left alone.
+	 * already, it is enabled and left alone; if it stopped it for lack of a
+	 * request, it is left stopped.
 	 */
 	if (using_desc_dma(hsotg) && !dir_in) {
-		if (!(dwc2_readl(hsotg, epctl_reg) & DXEPCTL_EPENA))
+		if (!(dwc2_readl(hsotg, epctl_reg) & DXEPCTL_EPENA) &&
+		    !hs_ep->isoc_out_stopped)
 			dwc2_gadget_isoc_out_bna_reset(hs_ep, true);
 		return;
 	}
@@ -4093,14 +4129,22 @@ void dwc2_hsotg_disconnect(struct dwc2_hsotg *hsotg)
 		dwc2_clear_bit(hsotg, GOTGCTL, GOTGCTL_DEVHNPEN);
 	}
 
-	/* all endpoints should be shutdown */
+	/*
+	 * all endpoints should be shutdown. Bump the disable count first, see
+	 * dwc2_hsotg_ep_disable(): a giveback that dropped the lock must not
+	 * go on with an endpoint of a gadget that goes away.
+	 */
 	for (ep = 0; ep < hsotg->num_of_eps; ep++) {
-		if (hsotg->eps_in[ep])
+		if (hsotg->eps_in[ep]) {
+			hsotg->eps_in[ep]->disable_count++;
 			kill_all_requests(hsotg, hsotg->eps_in[ep],
 					  -ESHUTDOWN);
-		if (hsotg->eps_out[ep])
+		}
+		if (hsotg->eps_out[ep]) {
+			hsotg->eps_out[ep]->disable_count++;
 			kill_all_requests(hsotg, hsotg->eps_out[ep],
 					  -ESHUTDOWN);
+		}
 	}
 
 	call_gadget(hsotg, disconnect);
@@ -4933,9 +4977,7 @@ static int dwc2_hsotg_ep_enable(struct usb_ep *ep,
 		hs_ep->target_frame = TARGET_FRAME_INITIAL;
 		hs_ep->next_desc = 0;
 		hs_ep->compl_desc = 0;
-		hs_ep->isoc_out_stopped = 0;
-		hs_ep->isoc_out_bna = 0;
-		hs_ep->isoc_out_restarted = 0;
+		dwc2_gadget_bna_state_reset(hs_ep);
 		if (dir_in) {
 			hs_ep->periodic = 1;
 			mask = dwc2_readl(hsotg, DIEPMSK);
@@ -5094,12 +5136,20 @@ static int dwc2_hsotg_ep_disable(struct usb_ep *ep)
 	/*
 	 * An isochronous OUT endpoint disabled by a BNA may still hold packets
 	 * at the head of the Rx FIFO, which EP0 shares, see
-	 * dwc2_gadget_isoc_out_drain().
+	 * dwc2_gadget_isoc_out_drain(). Once the endpoint is gone no BNA comes
+	 * to drain on, so give the drain more time here. A Rx FIFO flush does
+	 * not help: the core holds the packet for a DMA write that waits for
+	 * a descriptor, and the flush waits for the AHB master to go idle.
 	 */
 	if (using_desc_dma(hsotg) && hs_ep->isochronous && !dir_in &&
 	    hs_ep->isoc_out_bna && !(ctrl & DXEPCTL_EPENA)) {
 		dwc2_writel(hsotg, ctrl | DXEPCTL_SNAK, epctrl_reg);
-		dwc2_gadget_isoc_out_drain(hs_ep);
+		dwc2_gadget_isoc_out_drain(hs_ep,
+					   DWC2_ISOC_OUT_DRAIN_DISABLE_US);
+		if (hs_ep->isoc_out_bna)
+			dev_warn(hsotg->dev,
+				 "%s: packets left in the Rx FIFO at disable\n",
+				 hs_ep->ep.name);
 	}
 
 	if (ctrl & DXEPCTL_EPENA)
@@ -5120,13 +5170,9 @@ static int dwc2_hsotg_ep_disable(struct usb_ep *ep)
 	 * endpoint or go into its descriptor chain. The count tells a
 	 * giveback that dropped the lock that the endpoint went away.
 	 */
-	hs_ep->isoc_out_stopped = 0;
-	hs_ep->isoc_out_bna = 0;
-	hs_ep->isoc_out_restarted = 0;
+	dwc2_gadget_bna_state_reset(hs_ep);
 	hs_ep->target_frame = TARGET_FRAME_INITIAL;
 	hs_ep->disable_count++;
-	hs_ep->bna_pending = 0;
-	hs_ep->bna_restarted = 0;
 
 	/* terminate all requests with shutdown */
 	kill_all_requests(hsotg, hs_ep, -ESHUTDOWN);
