@@ -1150,6 +1150,8 @@ static bool dwc2_gadget_isoc_out_held_packet(struct dwc2_hsotg_ep *hs_ep)
 #define DWC2_ISOC_OUT_DRAIN_US		200
 /* The same when the endpoint is disabled, and no BNA comes to drain on. */
 #define DWC2_ISOC_OUT_DRAIN_DISABLE_US	2000
+/* Times a drain that could not finish leaves the endpoint to the next BNA. */
+#define DWC2_ISOC_OUT_DRAIN_TRIES	4
 
 /*
  * dwc2_gadget_isoc_out_drain_settled - see whether descriptor 0 is free again
@@ -1175,7 +1177,33 @@ static bool dwc2_gadget_isoc_out_drain_settled(struct dwc2_hsotg_ep *hs_ep)
 	WRITE_ONCE(desc->status,
 		   DEV_DMA_BUFF_STS_HBUSY << DEV_DMA_BUFF_STS_SHIFT);
 	hs_ep->isoc_out_drain_busy = 0;
+	hs_ep->isoc_out_drain_tries = 0;
 	return true;
+}
+
+/*
+ * dwc2_gadget_isoc_out_drain_retry - leave a stopped isochronous OUT endpoint
+ * whose drain could not finish open to the next BNA.
+ * @hs_ep: The isochronous OUT endpoint.
+ *
+ * Once the core has written descriptor 0, it raises BNA for the next packet it
+ * holds, and the handler drains on. A descriptor the core never writes back
+ * would turn that into a BNA on every interrupt, so the endpoint is left
+ * unmasked only DWC2_ISOC_OUT_DRAIN_TRIES times in a row; after that it stays
+ * masked until a request is queued or the endpoint is disabled.
+ */
+static void dwc2_gadget_isoc_out_drain_retry(struct dwc2_hsotg_ep *hs_ep)
+{
+	if (!hs_ep->isoc_out_stopped)
+		return;
+	if (hs_ep->isoc_out_drain_tries >= DWC2_ISOC_OUT_DRAIN_TRIES) {
+		dev_warn_ratelimited(hs_ep->parent->dev,
+				     "%s: descriptor 0 not written back, endpoint left stopped\n",
+				     hs_ep->ep.name);
+		return;
+	}
+	hs_ep->isoc_out_drain_tries++;
+	dwc2_hsotg_ctrl_epint(hs_ep->parent, hs_ep->index, 0, 1);
 }
 
 /*
@@ -1202,7 +1230,9 @@ static bool dwc2_gadget_isoc_out_drain_settled(struct dwc2_hsotg_ep *hs_ep)
  * unmasked: the core raises BNA again for the packet it holds, and the
  * handler drains on. If the core took a descriptor but has not written it,
  * the descriptor stays with the core, see
- * dwc2_gadget_isoc_out_drain_settled(), and the endpoint stays masked.
+ * dwc2_gadget_isoc_out_drain_settled(); the endpoint is left unmasked then
+ * too, so that the BNA of the packet after it drains on once it is written,
+ * see dwc2_gadget_isoc_out_drain_retry().
  *
  * Descriptor 0 is host busy again afterwards, so that the completion loop
  * does not take a packet for a request queued later.
@@ -1218,8 +1248,12 @@ static void dwc2_gadget_isoc_out_drain(struct dwc2_hsotg_ep *hs_ep,
 	u32 mask = 0;
 	int ret;
 
-	if (!hs_ep->isoc_out_drain || !dwc2_gadget_isoc_out_drain_settled(hs_ep))
+	if (!hs_ep->isoc_out_drain)
 		return;
+	if (!dwc2_gadget_isoc_out_drain_settled(hs_ep)) {
+		dwc2_gadget_isoc_out_drain_retry(hs_ep);
+		return;
+	}
 
 	dwc2_gadget_get_desc_params(hs_ep, &mask);
 	/* A packet may take 110 us: do not start one past the budget. */
@@ -1236,6 +1270,7 @@ static void dwc2_gadget_isoc_out_drain(struct dwc2_hsotg_ep *hs_ep,
 		ret = dwc2_gadget_isoc_out_wait_packet(hs_ep, &waited);
 		if (ret < 0) {
 			hs_ep->isoc_out_drain_busy = 1;
+			dwc2_gadget_isoc_out_drain_retry(hs_ep);
 			return;
 		}
 		WRITE_ONCE(desc->status, hbusy);
@@ -1269,6 +1304,7 @@ static void dwc2_gadget_bna_state_reset(struct dwc2_hsotg_ep *hs_ep)
 		WRITE_ONCE(hs_ep->desc_list[0].status,
 			   DEV_DMA_BUFF_STS_HBUSY << DEV_DMA_BUFF_STS_SHIFT);
 	hs_ep->isoc_out_drain_busy = 0;
+	hs_ep->isoc_out_drain_tries = 0;
 	hs_ep->bna_pending = 0;
 	hs_ep->bna_restarted = 0;
 }
@@ -1451,7 +1487,6 @@ static void dwc2_hsotg_start_req(struct dwc2_hsotg *hsotg,
 	if (!continuing) {
 		hs_ep->bna_restarts = 0;
 		hs_ep->bna_pending = 0;
-		hs_ep->bna_restarted = 0;
 	}
 
 	dma_reg = dir_in ? DIEPDMA(index) : DOEPDMA(index);
@@ -2872,8 +2907,9 @@ static void dwc2_gadget_wait_desc_done(struct dwc2_hsotg_ep *hs_ep)
  * race with that write and lose the packet. A BNA on an OUT endpoint is only
  * reported.
  *
- * A BNA seen while the endpoint is still enabled is restarted from the
- * endpoint-disabled interrupt that follows. A BNA that leaves a request
+ * A BNA seen while the endpoint is still enabled disables the endpoint, and
+ * the restart runs from the endpoint-disabled interrupt that this is sure to
+ * bring. A BNA that leaves a request
  * current and is not restarted is reported as a warning: the endpoint stays
  * stopped until the request is dequeued.
  *
@@ -2899,12 +2935,15 @@ static void dwc2_gadget_handle_nonisoc_bna(struct dwc2_hsotg_ep *hs_ep,
 		       status >> DEV_DMA_BUFF_STS_SHIFT == DEV_DMA_BUFF_STS_HREADY;
 
 	/*
-	 * Not disabled yet: restart from the endpoint-disabled interrupt, see
+	 * Not disabled yet. Disable it, so that an endpoint-disabled
+	 * interrupt is sure to come, and restart from there, see
 	 * dwc2_gadget_handle_ep_disabled().
 	 */
 	if (hs_ep->dir_in && hs_req && !hs_ep->halted &&
 	    (epctl & DXEPCTL_EPENA)) {
 		hs_ep->bna_pending = 1;
+		dwc2_writel(hsotg, epctl | DXEPCTL_SNAK | DXEPCTL_EPDIS,
+			    epctl_reg);
 		return;
 	}
 
@@ -3840,10 +3879,13 @@ static void dwc2_hsotg_epint(struct dwc2_hsotg *hsotg, unsigned int idx,
 			__func__, dwc2_readl(hsotg, epctl_reg),
 			dwc2_readl(hsotg, epsiz_reg));
 
-		/* See dwc2_gadget_handle_nonisoc_bna() */
+		/*
+		 * See dwc2_gadget_handle_nonisoc_bna(). bna_restarted is left
+		 * to the endpoint-disabled handler below, which may still have
+		 * an interrupt of the BNA to handle.
+		 */
 		hs_ep->bna_restarts = 0;
 		hs_ep->bna_pending = 0;
-		hs_ep->bna_restarted = 0;
 
 		/* In DDMA handle isochronous requests separately */
 		if (using_desc_dma(hsotg) && hs_ep->isochronous) {
