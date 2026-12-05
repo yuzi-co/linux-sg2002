@@ -30,7 +30,7 @@ v<x.y[.z]>-ironkvm.<n>
     moved; a change to the tree gets the next <n>.
 
 
-ironkvm/7.4-rc at v7.4-rc5-ironkvm.5
+ironkvm/7.4-rc at v7.4-rc5-ironkvm.6
 ------------------------------------
 
 ironkvm/7.3 at v7.3-ironkvm.4 rebased onto v7.4-rc4, then onto v7.4-rc5,
@@ -91,6 +91,12 @@ starts ironkvm/7.4 and v7.4-ironkvm.1.
     2 ms, the BNA state is forgotten on disable and enable, disconnect
     bumps the disable count, and a restarted bulk IN endpoint skips the
     TxFIFO flush only for its own pending endpoint-disabled interrupt.
+10. (v7.4-rc5-ironkvm.6) The dwc2 fixes from the fifth review before v4:
+    a drain that cannot finish leaves the stopped endpoint open to the
+    next BNA (at most four times in a row), the TxFIFO flush mark of a
+    restarted bulk IN endpoint survives until its endpoint-disabled
+    interrupt, and a bulk IN BNA seen while enabled disables the
+    endpoint so that its restart is sure to come.
 
 
 ironkvm/7.3 at v7.3-ironkvm.4
