@@ -120,6 +120,9 @@ struct dwc2_hsotg_req;
  * @isoc_out_drain_busy: Descriptor 0 of a descriptor DMA isochronous OUT
  *                       endpoint was taken by the core for a packet to drop
  *                       and has not been written back yet.
+ * @isoc_out_drain_tries: Times a stopped descriptor DMA isochronous OUT
+ *                        endpoint was left unmasked because its drain could
+ *                        not finish; see dwc2_gadget_isoc_out_drain_retry().
  * @disable_count: Bumped by dwc2_hsotg_ep_disable(), to tell whether the
  *                 endpoint was disabled while the lock was dropped.
  * @isoc_out_drain: Buffer for a descriptor DMA isochronous OUT endpoint to
@@ -175,6 +178,7 @@ struct dwc2_hsotg_ep {
 	unsigned int            isoc_out_bna:1;
 	unsigned int            isoc_out_restarted:1;
 	unsigned int            isoc_out_drain_busy:1;
+	unsigned int            isoc_out_drain_tries:3;
 	unsigned int            disable_count;
 	u8                      bna_restarts;
 	unsigned int            bna_pending:1;
