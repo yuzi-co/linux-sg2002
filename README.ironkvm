@@ -30,6 +30,20 @@ v<x.y[.z]>-ironkvm.<n>
     moved; a change to the tree gets the next <n>.
 
 
+ironkvm/7.4 at v7.4-ironkvm.1
+-----------------------------
+
+ironkvm/7.4-rc at v7.4-rc5-ironkvm.6 (below) rebased onto v7.4, without a
+conflict or a dropped commit. On top of it:
+
+ 1. "usb: dwc2: gadget: replace the v4 descriptor DMA series with v6": the
+    simpler BNA handling posted upstream as v5 on 2026-12-18, with the fixes
+    for its review, in place of what items 1, 2, 4 and 6 to 10 below built
+    up. The descriptor read-back (g_dma_desc_readback), the NAK of OUT
+    endpoints without a request and remote wakeup stay.
+ 2. The configurations regenerated for 7.4, and this section.
+
+
 ironkvm/7.4-rc at v7.4-rc5-ironkvm.6
 ------------------------------------
 
